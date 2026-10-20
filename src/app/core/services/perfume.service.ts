@@ -4,7 +4,7 @@ import { Injectable, signal } from '@angular/core';
 import { filters, promoCodes } from '../data/perfumes.data';
 import { Perfume, ProductFilters } from '@core/models/store.models';
 import { environment } from '../../../environments/environment';
-import { finalize } from 'rxjs';
+import { finalize, map } from 'rxjs';
 
 @Injectable({ providedIn: 'root' })
 export class PerfumeService {
@@ -32,6 +32,7 @@ export class PerfumeService {
     this.loadError.set(null);
 
     this.http.get<Perfume[]>(`${environment.apiBaseUrl}/api/products`).pipe(
+      map((products) => products.map((product) => this.resolveProductImage(product))),
       finalize(() => this.loading.set(false))
     ).subscribe({
       next: (products) => {
@@ -100,12 +101,20 @@ export class PerfumeService {
     }
   }
 
-  create(product: Omit<Perfume, 'id'>, token: string) {
-    return this.http.post<Perfume>(`${environment.apiBaseUrl}/api/products`, product, { headers: this.adminHeaders(token) });
+  create(product: Omit<Perfume, 'id'>, imageFile: File, token: string) {
+    return this.http.post<Perfume>(
+      `${environment.apiBaseUrl}/api/products`,
+      this.productFormData(product, imageFile),
+      { headers: this.adminHeaders(token) }
+    ).pipe(map((savedProduct) => this.resolveProductImage(savedProduct)));
   }
 
-  update(id: number, product: Omit<Perfume, 'id'>, token: string) {
-    return this.http.put<Perfume>(`${environment.apiBaseUrl}/api/products/${id}`, product, { headers: this.adminHeaders(token) });
+  update(id: number, product: Omit<Perfume, 'id'>, imageFile: File | null, token: string) {
+    return this.http.put<Perfume>(
+      `${environment.apiBaseUrl}/api/products/${id}`,
+      this.productFormData(product, imageFile),
+      { headers: this.adminHeaders(token) }
+    ).pipe(map((savedProduct) => this.resolveProductImage(savedProduct)));
   }
 
   delete(id: number, token: string) {
@@ -115,5 +124,32 @@ export class PerfumeService {
   private adminHeaders(token: string): HttpHeaders {
     return new HttpHeaders({ Authorization: `Bearer ${token}` });
   }
-}
 
+  private productFormData(product: Omit<Perfume, 'id'>, imageFile: File | null): FormData {
+    const formData = new FormData();
+    formData.append('name', product.name);
+    formData.append('brand', product.brand);
+    formData.append('price', String(product.price));
+    formData.append('rating', String(product.rating));
+    formData.append('gender', product.gender);
+    formData.append('image', '');
+    formData.append('description', product.description);
+    formData.append('category', product.category);
+    product.notes.forEach((note) => formData.append('notes', note));
+    formData.append('concentration', product.concentration);
+    product.season.forEach((season) => formData.append('season', season));
+    formData.append('stockQuantity', String(product.stockQuantity ?? 0));
+    formData.append('isFeatured', String(!!product.isFeatured));
+    if (imageFile) formData.append('imageFile', imageFile, imageFile.name);
+    return formData;
+  }
+
+  private resolveProductImage(product: Perfume): Perfume {
+    if (!product.image.startsWith('/api/products/')) return product;
+
+    return {
+      ...product,
+      image: `${environment.apiBaseUrl.replace(/\/$/, '')}${product.image}`
+    };
+  }
+}

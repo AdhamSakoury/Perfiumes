@@ -65,10 +65,23 @@
             <input type="number" min="0" name="stockQuantity" [(ngModel)]="form.stockQuantity">
           </label>
 
-          <label class="form-field sm:col-span-2">
-            <span>{{ 'imageUrl' | t }}</span>
-            <input name="image" [(ngModel)]="form.image">
-          </label>
+          <div class="form-field sm:col-span-2">
+            <label for="product-image" class="text-sm font-semibold text-nubian-brown dark:text-nubian-sand">{{ 'productImage' | t }}</label>
+            <input
+              #imageInput
+              id="product-image"
+              type="file"
+              name="imageFile"
+              accept="image/jpeg,image/png,image/webp,image/gif"
+              (change)="onImageSelected($event)">
+            <p class="text-xs text-nubian-earth dark:text-nubian-sand">{{ 'productImageHint' | t }}</p>
+            @if (selectedImagePreview || form.image) {
+              <img
+                [src]="selectedImagePreview || form.image"
+                [alt]="form.name || ('productImage' | t)"
+                class="w-24 h-24 rounded-lg object-cover border border-nubian-gold/25">
+            }
+          </div>
 
           <label class="form-field sm:col-span-2">
             <span>{{ 'description' | t }}</span>

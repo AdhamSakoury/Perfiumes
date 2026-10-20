@@ -1,5 +1,5 @@
 import { EgpPipe } from '@shared/pipes/egp.pipe';
-import { Component } from '@angular/core';
+import { Component, ElementRef, OnDestroy, ViewChild } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { Router, RouterLink } from '@angular/router';
 import { Perfume } from '@core/models/store.models';
@@ -22,7 +22,7 @@ const EMPTY_FORM: ProductForm = {
   price: 0,
   rating: 4.5,
   gender: 'Unisex',
-  image: 'https://placehold.co/600x600?text=Gnouby+Perfume',
+  image: '',
   description: '',
   category: '',
   notesText: '',
@@ -32,6 +32,9 @@ const EMPTY_FORM: ProductForm = {
   isFeatured: false
 };
 
+const MAX_IMAGE_SIZE_BYTES = 5 * 1024 * 1024;
+const ALLOWED_IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'image/gif'];
+
 @Component({
   selector: 'app-admin-products',
   standalone: true,
@@ -39,8 +42,12 @@ const EMPTY_FORM: ProductForm = {
   templateUrl: './admin-products.component.html',
   styleUrl: './admin-products.component.css'
 })
-export class AdminProductsComponent {
+export class AdminProductsComponent implements OnDestroy {
+  @ViewChild('imageInput') private imageInput?: ElementRef<HTMLInputElement>;
+
   form: ProductForm = { ...EMPTY_FORM };
+  selectedImage: File | null = null;
+  selectedImagePreview: string | null = null;
   saving = false;
   deletingId: number | null = null;
   tokenLoading = false;
@@ -98,6 +105,10 @@ export class AdminProductsComponent {
     return typeof this.form.id === 'number';
   }
 
+  ngOnDestroy(): void {
+    this.clearSelectedImage();
+  }
+
   get genderOptions(): CustomDropdownOption[] {
     return [
       { value: 'Men', label: this.i18n.t('men'), icon: 'fa-mars' },
@@ -125,10 +136,36 @@ export class AdminProductsComponent {
     this.setPage(this.safeCurrentPage - 1);
   }
 
+  onImageSelected(event: Event): void {
+    const input = event.target as HTMLInputElement;
+    const file = input.files?.[0];
+    if (!file) return;
+
+    if (!ALLOWED_IMAGE_TYPES.includes(file.type)) {
+      input.value = '';
+      this.toast.show(this.i18n.t('invalidProductImage'), 'error');
+      return;
+    }
+
+    if (file.size > MAX_IMAGE_SIZE_BYTES) {
+      input.value = '';
+      this.toast.show(this.i18n.t('productImageTooLarge'), 'error');
+      return;
+    }
+
+    this.clearSelectedImage();
+    this.selectedImage = file;
+    this.selectedImagePreview = URL.createObjectURL(file);
+  }
+
   submit(): void {
     if (!this.isAdmin || this.saving) return;
     if (!this.form.name.trim() || !this.form.brand.trim() || !this.form.category.trim()) {
       this.toast.show(this.i18n.t('productRequiredFields'), 'error');
+      return;
+    }
+    if (!this.isEditing && !this.selectedImage) {
+      this.toast.show(this.i18n.t('productImageRequired'), 'error');
       return;
     }
 
@@ -136,8 +173,8 @@ export class AdminProductsComponent {
     this.withAdminToken((token) => {
       const payload = this.formToPayload();
       const request = this.isEditing
-        ? this.perfumeService.update(this.form.id!, payload, token)
-        : this.perfumeService.create(payload, token);
+        ? this.perfumeService.update(this.form.id!, payload, this.selectedImage, token)
+        : this.perfumeService.create(payload, this.selectedImage!, token);
 
       request.subscribe({
         next: () => {
@@ -156,6 +193,7 @@ export class AdminProductsComponent {
   }
 
   edit(product: Perfume): void {
+    this.clearSelectedImage();
     this.form = {
       ...product,
       notesText: product.notes.join(', '),
@@ -192,7 +230,15 @@ export class AdminProductsComponent {
   }
 
   resetForm(): void {
+    this.clearSelectedImage();
+    if (this.imageInput) this.imageInput.nativeElement.value = '';
     this.form = { ...EMPTY_FORM };
+  }
+
+  private clearSelectedImage(): void {
+    if (this.selectedImagePreview) URL.revokeObjectURL(this.selectedImagePreview);
+    this.selectedImage = null;
+    this.selectedImagePreview = null;
   }
 
   private withAdminToken(callback: (token: string) => void): void {

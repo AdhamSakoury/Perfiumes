@@ -47,7 +47,20 @@ public sealed class ProductRepository(PerfiumesDbContext db, IWebHostEnvironment
         return product is null ? null : ToDto(product);
     }
 
-    public async Task<Product> CreateAsync(ProductCreateRequest request)
+    public async Task<(byte[] Data, string ContentType)?> GetImageAsync(int id)
+    {
+        var product = await db.Products
+            .AsNoTracking()
+            .Where(item => item.Id == id)
+            .Select(item => new { item.ImageData, item.ImageContentType })
+            .FirstOrDefaultAsync();
+
+        return product?.ImageData is { Length: > 0 } && !string.IsNullOrWhiteSpace(product.ImageContentType)
+            ? (product.ImageData, product.ImageContentType)
+            : null;
+    }
+
+    public async Task<Product> CreateAsync(ProductCreateRequest request, byte[] imageData, string imageContentType)
     {
         await EnsureSeedAsync();
         var now = DateTimeOffset.UtcNow;
@@ -61,7 +74,9 @@ public sealed class ProductRepository(PerfiumesDbContext db, IWebHostEnvironment
             Price = request.Price,
             Rating = request.Rating,
             Gender = request.Gender.Trim(),
-            Image = request.Image.Trim(),
+            Image = string.Empty,
+            ImageData = imageData,
+            ImageContentType = imageContentType,
             Description = request.Description.Trim(),
             Category = request.Category.Trim(),
             NotesJson = SerializeList(request.Notes),
@@ -78,7 +93,11 @@ public sealed class ProductRepository(PerfiumesDbContext db, IWebHostEnvironment
         return ToDto(product);
     }
 
-    public async Task<Product?> UpdateAsync(int id, ProductUpdateRequest request)
+    public async Task<Product?> UpdateAsync(
+        int id,
+        ProductUpdateRequest request,
+        byte[]? imageData,
+        string? imageContentType)
     {
         await EnsureSeedAsync();
         var product = await db.Products.FirstOrDefaultAsync(item => item.Id == id);
@@ -92,7 +111,12 @@ public sealed class ProductRepository(PerfiumesDbContext db, IWebHostEnvironment
         product.Price = request.Price;
         product.Rating = request.Rating;
         product.Gender = request.Gender.Trim();
-        product.Image = request.Image.Trim();
+        if (imageData is not null && imageContentType is not null)
+        {
+            product.Image = string.Empty;
+            product.ImageData = imageData;
+            product.ImageContentType = imageContentType;
+        }
         product.Description = request.Description.Trim();
         product.Category = request.Category.Trim();
         product.NotesJson = SerializeList(request.Notes);
@@ -133,6 +157,8 @@ BEGIN
         [Rating] decimal(3,1) NOT NULL,
         [Gender] nvarchar(32) NOT NULL,
         [Image] nvarchar(1000) NOT NULL,
+        [ImageData] varbinary(max) NULL,
+        [ImageContentType] nvarchar(100) NULL,
         [Description] nvarchar(2000) NOT NULL,
         [Category] nvarchar(120) NOT NULL,
         [NotesJson] nvarchar(max) NOT NULL,
@@ -143,6 +169,14 @@ BEGIN
         [CreatedAt] datetimeoffset NOT NULL,
         [UpdatedAt] datetimeoffset NOT NULL
     );
+END
+IF COL_LENGTH(N'Products', N'ImageData') IS NULL
+BEGIN
+    ALTER TABLE [Products] ADD [ImageData] varbinary(max) NULL;
+END
+IF COL_LENGTH(N'Products', N'ImageContentType') IS NULL
+BEGIN
+    ALTER TABLE [Products] ADD [ImageContentType] nvarchar(100) NULL;
 END
 """);
     }
@@ -197,7 +231,9 @@ END
             product.Price,
             product.Rating,
             product.Gender,
-            product.Image,
+            product.ImageData is { Length: > 0 } && !string.IsNullOrWhiteSpace(product.ImageContentType)
+                ? $"/api/products/{product.Id}/image"
+                : product.Image,
             product.Description,
             product.Category,
             DeserializeList(product.NotesJson),

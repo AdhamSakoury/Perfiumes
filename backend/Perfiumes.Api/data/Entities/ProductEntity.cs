@@ -9,6 +9,8 @@ public sealed class ProductEntity
     public decimal Rating { get; set; }
     public string Gender { get; set; } = string.Empty;
     public string Image { get; set; } = string.Empty;
+    public byte[]? ImageData { get; set; }
+    public string? ImageContentType { get; set; }
     public string Description { get; set; } = string.Empty;
     public string Category { get; set; } = string.Empty;
     public string NotesJson { get; set; } = "[]";
