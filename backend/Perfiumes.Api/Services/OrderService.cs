@@ -386,176 +386,183 @@ END
 
     public async Task<OrderDto> CreateAsync(CreateOrderRequest request, string? authenticatedEmail = null)
     {
-        // The stock check and decrement must occur in one serializable transaction.
-        // Otherwise two checkouts can both read the last units before either saves.
-        await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.Serializable);
-        var now = DateTimeOffset.UtcNow;
         var id = $"ORD-{DateTimeOffset.UtcNow.ToUnixTimeMilliseconds():X}";
-        var normalizedEmail = request.UserEmail.Trim().ToLowerInvariant();
-        var clientRequestId = string.IsNullOrWhiteSpace(request.ClientRequestId) ? null : request.ClientRequestId.Trim();
+        var strategy = db.Database.CreateExecutionStrategy();
 
-        if (clientRequestId?.Length > 80)
+        return await strategy.ExecuteAsync(async () =>
         {
-            throw new InvalidOperationException("Invalid payment attempt identifier.");
-        }
+            db.ChangeTracker.Clear();
 
-        if (clientRequestId is not null)
-        {
-            var existingOrder = await db.Orders
-                .AsNoTracking()
-                .AsSplitQuery()
-                .Include(item => item.Items)
-                .Include(item => item.TrackingEvents)
-                .FirstOrDefaultAsync(item => item.UserEmail == normalizedEmail && item.ClientRequestId == clientRequestId);
-            if (existingOrder is not null)
+            // The stock check and decrement must occur in one serializable transaction.
+            // Otherwise two checkouts can both read the last units before either saves.
+            await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.Serializable);
+            var now = DateTimeOffset.UtcNow;
+            var normalizedEmail = request.UserEmail.Trim().ToLowerInvariant();
+            var clientRequestId = string.IsNullOrWhiteSpace(request.ClientRequestId) ? null : request.ClientRequestId.Trim();
+
+            if (clientRequestId?.Length > 80)
             {
-                return ToDto(existingOrder);
-            }
-        }
-
-        var customer = await db.Users.AsNoTracking().FirstOrDefaultAsync(u => u.Email == normalizedEmail);
-        if (customer is not null && customer.IsBlocked)
-        {
-            throw new UnauthorizedAccessException("Your account has been suspended. You cannot place orders.");
-        }
-
-        ValidateShippingAddress(request.ShippingAddress);
-        var paymentMethod = NormalizePaymentMethod(request.PaymentMethod);
-
-        // Anti-abuse: If the customer has cancelled 3 or more orders in the last 30 days, Cash on Delivery is disabled.
-        if (paymentMethod == "cashOnDelivery")
-        {
-            var thirtyDaysAgo = now.AddDays(-30);
-            var cancellationCount = await db.Orders
-                .CountAsync(o => o.UserEmail == normalizedEmail && o.Status == "Cancelled" && o.Date >= thirtyDaysAgo);
-            if (cancellationCount >= 3)
-            {
-                throw new InvalidOperationException("تم تعطيل خيار الدفع عند الاستلام لحسابك مؤقتاً لتكرار إلغاء الطلبات (3 مرات أو أكثر خلال 30 يوم). يرجى إتمام الدفع عبر البطاقة البنكية أو المحفظة الإلكترونية. / Cash on Delivery is temporarily disabled for your account due to repeated order cancellations (3+ in the last 30 days). Please pay using Card or Wallet.");
-            }
-        }
-
-        var pricing = await CalculatePricingAsync(
-            request.Items,
-            request.PromoCode,
-            request.DeliveryZoneId,
-            request.DeliveryAreaId,
-            paymentMethod);
-        var quote = pricing.Quote;
-        var products = pricing.Products;
-        var requestedQuantities = pricing.RequestedQuantities;
-        var promoCode = NormalizePromoCode(request.PromoCode);
-        var paymentStatus = paymentMethod == "wallet"
-            ? (quote.AmountDueAtDelivery > 0 ? "partiallyPaid" : "paid")
-            : "pending";
-        var paymentProvider = NormalizePaymentProvider(paymentMethod, request.PaymentProvider);
-        var paymentReference = paymentMethod is "wallet" or "card" ? $"PAY-{Guid.NewGuid():N}"[..20].ToUpperInvariant() : string.Empty;
-        var shippingCity = string.IsNullOrWhiteSpace(request.ShippingAddress.City)
-            ? quote.DeliveryZoneName
-            : request.ShippingAddress.City;
-        var estimatedDelivery = now.AddDays(quote.EstimatedDays);
-        var courierName = SelectCourier(shippingCity);
-
-        if (paymentMethod == "wallet")
-        {
-            if (string.IsNullOrWhiteSpace(authenticatedEmail)
-                || !authenticatedEmail.Trim().Equals(normalizedEmail, StringComparison.OrdinalIgnoreCase))
-            {
-                throw new UnauthorizedAccessException("Wallet payment requires the logged-in customer.");
+                throw new InvalidOperationException("Invalid payment attempt identifier.");
             }
 
-            var wallet = await db.UserWallets
-                .FirstOrDefaultAsync(item => item.UserEmail == normalizedEmail);
-            if (wallet is null)
+            if (clientRequestId is not null)
             {
-                throw new InvalidOperationException("Wallet was not found for this customer.");
-            }
-
-            var amount = quote.OnlinePaymentAmount;
-            if (amount > 0 && wallet.Balance < amount)
-            {
-                throw new InvalidOperationException("Insufficient wallet balance.");
-            }
-
-            if (amount > 0)
-            {
-                wallet.Balance -= amount;
-                wallet.LifetimeDebit += amount;
-                wallet.UpdatedAt = now;
-                db.WalletTransactions.Add(new WalletTransactionEntity
+                var existingOrder = await db.Orders
+                    .AsNoTracking()
+                    .AsSplitQuery()
+                    .Include(item => item.Items)
+                    .Include(item => item.TrackingEvents)
+                    .FirstOrDefaultAsync(item => item.UserEmail == normalizedEmail && item.ClientRequestId == clientRequestId);
+                if (existingOrder is not null)
                 {
-                    Id = $"wtx_{Guid.NewGuid():N}",
-                    WalletId = wallet.Id,
-                    Amount = amount,
-                    Type = "debit",
-                    ActorRole = "customer",
-                    Reason = $"Payment for order {id} (products only; delivery collected on arrival)",
-                    ReferenceId = id,
-                    CreatedAt = now
-                });
+                    return ToDto(existingOrder);
+                }
             }
-        }
 
-        var (defaultLat, defaultLng) = GetCityCoordinates(shippingCity);
-        var custLat = request.ShippingAddress.Latitude ?? defaultLat;
-        var custLng = request.ShippingAddress.Longitude ?? defaultLng;
-
-        var order = new OrderEntity
-        {
-            Id = id,
-            ClientRequestId = clientRequestId,
-            UserEmail = normalizedEmail,
-            Status = "Processing",
-            Date = now,
-            Subtotal = quote.Subtotal,
-            Discount = quote.Discount,
-            ShippingFee = quote.ShippingFee,
-            Total = quote.Total,
-            OnlinePaymentAmount = quote.OnlinePaymentAmount,
-            AmountDueAtDelivery = quote.AmountDueAtDelivery,
-            PaymentMethod = paymentMethod,
-            PaymentStatus = paymentStatus,
-            PaymentProvider = paymentProvider,
-            PaymentReference = paymentReference,
-            DeliveryZoneId = quote.DeliveryZoneId,
-            DeliveryZoneName = quote.DeliveryZoneName,
-            DeliveryAreaId = quote.DeliveryAreaId,
-            DeliveryAreaName = quote.DeliveryAreaName,
-            CourierName = courierName,
-            TrackingNumber = string.Empty,
-            EstimatedDelivery = estimatedDelivery,
-            ShippingName = request.ShippingAddress.Name,
-            ShippingPhone = request.ShippingAddress.Phone,
-            ShippingStreet = request.ShippingAddress.Street,
-            ShippingCity = shippingCity,
-            ShippingState = request.ShippingAddress.State,
-            ShippingZip = request.ShippingAddress.Zip,
-            ShippingCountry = request.ShippingAddress.Country,
-            CustomerLatitude = custLat,
-            CustomerLongitude = custLng,
-            PromoCode = promoCode,
-            Items = request.Items.Select(item => new OrderItemEntity
+            var customer = await db.Users.AsNoTracking().FirstOrDefaultAsync(u => u.Email == normalizedEmail);
+            if (customer is not null && customer.IsBlocked)
             {
-                Id = $"item_{Guid.NewGuid():N}",
-                OrderId = id,
-                ProductId = item.Id,
-                Name = products[item.Id].Name,
-                Price = products[item.Id].Price,
-                Image = products[item.Id].Image,
-                Quantity = item.Quantity
-            }).ToList()
-        };
+                throw new UnauthorizedAccessException("Your account has been suspended. You cannot place orders.");
+            }
 
-        foreach (var entry in requestedQuantities)
-        {
-            products[entry.Key].StockQuantity -= entry.Value;
-            products[entry.Key].UpdatedAt = now;
-        }
+            ValidateShippingAddress(request.ShippingAddress);
+            var paymentMethod = NormalizePaymentMethod(request.PaymentMethod);
 
-        order.TrackingEvents.Add(CreateTrackingEvent(id, "Processing", now));
-        db.Orders.Add(order);
-        await db.SaveChangesAsync();
-        await transaction.CommitAsync();
-        return ToDto(order);
+            // Anti-abuse: If the customer has cancelled 3 or more orders in the last 30 days, Cash on Delivery is disabled.
+            if (paymentMethod == "cashOnDelivery")
+            {
+                var thirtyDaysAgo = now.AddDays(-30);
+                var cancellationCount = await db.Orders
+                    .CountAsync(o => o.UserEmail == normalizedEmail && o.Status == "Cancelled" && o.Date >= thirtyDaysAgo);
+                if (cancellationCount >= 3)
+                {
+                    throw new InvalidOperationException("تم تعطيل خيار الدفع عند الاستلام لحسابك مؤقتاً لتكرار إلغاء الطلبات (3 مرات أو أكثر خلال 30 يوم). يرجى إتمام الدفع عبر البطاقة البنكية أو المحفظة الإلكترونية. / Cash on Delivery is temporarily disabled for your account due to repeated order cancellations (3+ in the last 30 days). Please pay using Card or Wallet.");
+                }
+            }
+
+            var pricing = await CalculatePricingAsync(
+                request.Items,
+                request.PromoCode,
+                request.DeliveryZoneId,
+                request.DeliveryAreaId,
+                paymentMethod);
+            var quote = pricing.Quote;
+            var products = pricing.Products;
+            var requestedQuantities = pricing.RequestedQuantities;
+            var promoCode = NormalizePromoCode(request.PromoCode);
+            var paymentStatus = paymentMethod == "wallet"
+                ? (quote.AmountDueAtDelivery > 0 ? "partiallyPaid" : "paid")
+                : "pending";
+            var paymentProvider = NormalizePaymentProvider(paymentMethod, request.PaymentProvider);
+            var paymentReference = paymentMethod is "wallet" or "card" ? $"PAY-{Guid.NewGuid():N}"[..20].ToUpperInvariant() : string.Empty;
+            var shippingCity = string.IsNullOrWhiteSpace(request.ShippingAddress.City)
+                ? quote.DeliveryZoneName
+                : request.ShippingAddress.City;
+            var estimatedDelivery = now.AddDays(quote.EstimatedDays);
+            var courierName = SelectCourier(shippingCity);
+
+            if (paymentMethod == "wallet")
+            {
+                if (string.IsNullOrWhiteSpace(authenticatedEmail)
+                    || !authenticatedEmail.Trim().Equals(normalizedEmail, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new UnauthorizedAccessException("Wallet payment requires the logged-in customer.");
+                }
+
+                var wallet = await db.UserWallets
+                    .FirstOrDefaultAsync(item => item.UserEmail == normalizedEmail);
+                if (wallet is null)
+                {
+                    throw new InvalidOperationException("Wallet was not found for this customer.");
+                }
+
+                var amount = quote.OnlinePaymentAmount;
+                if (amount > 0 && wallet.Balance < amount)
+                {
+                    throw new InvalidOperationException("Insufficient wallet balance.");
+                }
+
+                if (amount > 0)
+                {
+                    wallet.Balance -= amount;
+                    wallet.LifetimeDebit += amount;
+                    wallet.UpdatedAt = now;
+                    db.WalletTransactions.Add(new WalletTransactionEntity
+                    {
+                        Id = $"wtx_{Guid.NewGuid():N}",
+                        WalletId = wallet.Id,
+                        Amount = amount,
+                        Type = "debit",
+                        ActorRole = "customer",
+                        Reason = $"Payment for order {id} (products only; delivery collected on arrival)",
+                        ReferenceId = id,
+                        CreatedAt = now
+                    });
+                }
+            }
+
+            var (defaultLat, defaultLng) = GetCityCoordinates(shippingCity);
+            var custLat = request.ShippingAddress.Latitude ?? defaultLat;
+            var custLng = request.ShippingAddress.Longitude ?? defaultLng;
+
+            var order = new OrderEntity
+            {
+                Id = id,
+                ClientRequestId = clientRequestId,
+                UserEmail = normalizedEmail,
+                Status = "Processing",
+                Date = now,
+                Subtotal = quote.Subtotal,
+                Discount = quote.Discount,
+                ShippingFee = quote.ShippingFee,
+                Total = quote.Total,
+                OnlinePaymentAmount = quote.OnlinePaymentAmount,
+                AmountDueAtDelivery = quote.AmountDueAtDelivery,
+                PaymentMethod = paymentMethod,
+                PaymentStatus = paymentStatus,
+                PaymentProvider = paymentProvider,
+                PaymentReference = paymentReference,
+                DeliveryZoneId = quote.DeliveryZoneId,
+                DeliveryZoneName = quote.DeliveryZoneName,
+                DeliveryAreaId = quote.DeliveryAreaId,
+                DeliveryAreaName = quote.DeliveryAreaName,
+                CourierName = courierName,
+                TrackingNumber = string.Empty,
+                EstimatedDelivery = estimatedDelivery,
+                ShippingName = request.ShippingAddress.Name,
+                ShippingPhone = request.ShippingAddress.Phone,
+                ShippingStreet = request.ShippingAddress.Street,
+                ShippingCity = shippingCity,
+                ShippingState = request.ShippingAddress.State,
+                ShippingZip = request.ShippingAddress.Zip,
+                ShippingCountry = request.ShippingAddress.Country,
+                CustomerLatitude = custLat,
+                CustomerLongitude = custLng,
+                PromoCode = promoCode,
+                Items = request.Items.Select(item => new OrderItemEntity
+                {
+                    Id = $"item_{Guid.NewGuid():N}",
+                    OrderId = id,
+                    ProductId = item.Id,
+                    Name = products[item.Id].Name,
+                    Price = products[item.Id].Price,
+                    Image = products[item.Id].Image,
+                    Quantity = item.Quantity
+                }).ToList()
+            };
+
+            foreach (var entry in requestedQuantities)
+            {
+                products[entry.Key].StockQuantity -= entry.Value;
+                products[entry.Key].UpdatedAt = now;
+            }
+
+            order.TrackingEvents.Add(CreateTrackingEvent(id, "Processing", now));
+            db.Orders.Add(order);
+            await db.SaveChangesAsync();
+            await transaction.CommitAsync();
+            return ToDto(order);
+        });
     }
 
     public async Task<OrderDto?> MarkPaymentStartedAsync(string id, string provider, string reference)
@@ -659,140 +666,151 @@ END
 
     public async Task<OrderDto?> CancelByCustomerAsync(string id, string customerEmail)
     {
-        await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.Serializable);
-        var normalizedEmail = customerEmail.Trim().ToLowerInvariant();
-        var order = await db.Orders
-            .Include(item => item.Items)
-            .Include(item => item.TrackingEvents)
-            .FirstOrDefaultAsync(item => item.Id == id && item.UserEmail == normalizedEmail);
-        if (order is null)
+        var strategy = db.Database.CreateExecutionStrategy();
+        var cancelledOrder = await strategy.ExecuteAsync(async () =>
         {
-            return null;
-        }
-
-        // Rule 1: Cannot cancel if order is already out with courier or in delivery stage
-        if (!string.IsNullOrWhiteSpace(order.DeliveryUserId)
-            || order.Status is "ReadyForPickup" or "Shipped" or "OutForDelivery" or "Delivered")
-        {
-            var courierInfo = string.IsNullOrWhiteSpace(order.DeliveryName) ? "مندوب التوصيل" : order.DeliveryName;
-            throw new InvalidOperationException($"لا يمكن إلغاء الطلب لأنه خرج بالفعل مع {courierInfo} وهو في الطريق إليك. للتواصل برجاء مراسلة الدعم الفني. / This order cannot be cancelled because it is already with the courier on its way to you.");
-        }
-
-        if (order.Status is not "Processing" and not "OnHold" and not "Packed")
-        {
-            throw new InvalidOperationException("This order can no longer be cancelled because order processing has completed.");
-        }
-
-        // Rule 2: Repeated Cancellation Penalty Policy
-        // If the customer has cancelled 2 or more orders in the last 30 days, apply a cancellation penalty fee (50 EGP).
-        var thirtyDaysAgo = DateTimeOffset.UtcNow.AddDays(-30);
-        var recentCancellationsCount = await db.Orders
-            .CountAsync(item => item.UserEmail == normalizedEmail && item.Status == "Cancelled" && item.Date >= thirtyDaysAgo);
-
-        const int maxFreeCancellations = 2;
-        const decimal cancellationPenaltyFee = 50m;
-        var applyPenalty = recentCancellationsCount >= maxFreeCancellations;
-        var penaltyAmount = applyPenalty ? cancellationPenaltyFee : 0m;
-
-        var refundBase = GetRefundablePaidAmount(order);
-        var netRefund = Math.Max(0, refundBase - penaltyAmount);
-
-        var wallet = await db.UserWallets
-            .Include(item => item.Transactions)
-            .FirstOrDefaultAsync(item => item.UserEmail == normalizedEmail);
-
-        if (wallet is null && (netRefund > 0 || penaltyAmount > 0))
-        {
-            var user = await db.Users.AsNoTracking().FirstOrDefaultAsync(item => item.Email == normalizedEmail);
-            if (user is null)
+            db.ChangeTracker.Clear();
+            await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.Serializable);
+            var normalizedEmail = customerEmail.Trim().ToLowerInvariant();
+            var order = await db.Orders
+                .Include(item => item.Items)
+                .Include(item => item.TrackingEvents)
+                .FirstOrDefaultAsync(item => item.Id == id && item.UserEmail == normalizedEmail);
+            if (order is null)
             {
-                throw new InvalidOperationException("Customer account was not found.");
+                return null;
             }
 
-            var now = DateTimeOffset.UtcNow;
-            wallet = new UserWalletEntity
+            // Rule 1: Cannot cancel if order is already out with courier or in delivery stage
+            if (!string.IsNullOrWhiteSpace(order.DeliveryUserId)
+                || order.Status is "ReadyForPickup" or "Shipped" or "OutForDelivery" or "Delivered")
             {
-                Id = $"wallet_{Guid.NewGuid():N}",
-                UserId = user.Id,
-                UserEmail = user.Email,
-                Currency = "EGP",
-                CreatedAt = now,
-                UpdatedAt = now
-            };
-            db.UserWallets.Add(wallet);
-        }
+                var courierInfo = string.IsNullOrWhiteSpace(order.DeliveryName) ? "مندوب التوصيل" : order.DeliveryName;
+                throw new InvalidOperationException($"لا يمكن إلغاء الطلب لأنه خرج بالفعل مع {courierInfo} وهو في الطريق إليك. للتواصل برجاء مراسلة الدعم الفني. / This order cannot be cancelled because it is already with the courier on its way to you.");
+            }
 
-        // Process refund and penalty in wallet
-        if (refundBase > 0)
-        {
-            if (wallet is not null)
+            if (order.Status is not "Processing" and not "OnHold" and not "Packed")
             {
-                wallet.Balance += netRefund;
-                wallet.LifetimeCredit += netRefund;
+                throw new InvalidOperationException("This order can no longer be cancelled because order processing has completed.");
+            }
+
+            // Rule 2: Repeated Cancellation Penalty Policy
+            // If the customer has cancelled 2 or more orders in the last 30 days, apply a cancellation penalty fee (50 EGP).
+            var thirtyDaysAgo = DateTimeOffset.UtcNow.AddDays(-30);
+            var recentCancellationsCount = await db.Orders
+                .CountAsync(item => item.UserEmail == normalizedEmail && item.Status == "Cancelled" && item.Date >= thirtyDaysAgo);
+
+            const int maxFreeCancellations = 2;
+            const decimal cancellationPenaltyFee = 50m;
+            var applyPenalty = recentCancellationsCount >= maxFreeCancellations;
+            var penaltyAmount = applyPenalty ? cancellationPenaltyFee : 0m;
+
+            var refundBase = GetRefundablePaidAmount(order);
+            var netRefund = Math.Max(0, refundBase - penaltyAmount);
+
+            var wallet = await db.UserWallets
+                .Include(item => item.Transactions)
+                .FirstOrDefaultAsync(item => item.UserEmail == normalizedEmail);
+
+            if (wallet is null && (netRefund > 0 || penaltyAmount > 0))
+            {
+                var user = await db.Users.AsNoTracking().FirstOrDefaultAsync(item => item.Email == normalizedEmail);
+                if (user is null)
+                {
+                    throw new InvalidOperationException("Customer account was not found.");
+                }
+
+                var now = DateTimeOffset.UtcNow;
+                wallet = new UserWalletEntity
+                {
+                    Id = $"wallet_{Guid.NewGuid():N}",
+                    UserId = user.Id,
+                    UserEmail = user.Email,
+                    Currency = "EGP",
+                    CreatedAt = now,
+                    UpdatedAt = now
+                };
+                db.UserWallets.Add(wallet);
+            }
+
+            // Process refund and penalty in wallet
+            if (refundBase > 0)
+            {
+                if (wallet is not null)
+                {
+                    wallet.Balance += netRefund;
+                    wallet.LifetimeCredit += netRefund;
+                    wallet.UpdatedAt = DateTimeOffset.UtcNow;
+
+                    var refundReason = penaltyAmount > 0
+                        ? $"Refund for cancelled order {order.Id} (Deducted {penaltyAmount:0.##} EGP cancellation fee due to {recentCancellationsCount + 1} cancellations in 30 days)"
+                        : $"Refund for cancelled order {order.Id}";
+
+                    wallet.Transactions.Add(new WalletTransactionEntity
+                    {
+                        Id = $"wtx_{Guid.NewGuid():N}",
+                        WalletId = wallet.Id,
+                        Amount = netRefund,
+                        Type = "credit",
+                        ActorRole = "customer",
+                        Reason = refundReason,
+                        ReferenceId = $"refund_{order.Id}",
+                        CreatedAt = DateTimeOffset.UtcNow
+                    });
+                }
+                order.PaymentStatus = "refunded";
+            }
+            else if (penaltyAmount > 0 && wallet is not null)
+            {
+                // Cash on delivery with repeated cancellation: record penalty debit on wallet
+                wallet.Balance -= penaltyAmount;
+                wallet.LifetimeDebit += penaltyAmount;
                 wallet.UpdatedAt = DateTimeOffset.UtcNow;
-
-                var refundReason = penaltyAmount > 0
-                    ? $"Refund for cancelled order {order.Id} (Deducted {penaltyAmount:0.##} EGP cancellation fee due to {recentCancellationsCount + 1} cancellations in 30 days)"
-                    : $"Refund for cancelled order {order.Id}";
-
                 wallet.Transactions.Add(new WalletTransactionEntity
                 {
                     Id = $"wtx_{Guid.NewGuid():N}",
                     WalletId = wallet.Id,
-                    Amount = netRefund,
-                    Type = "credit",
-                    ActorRole = "customer",
-                    Reason = refundReason,
-                    ReferenceId = $"refund_{order.Id}",
+                    Amount = penaltyAmount,
+                    Type = "debit",
+                    ActorRole = "system",
+                    Reason = $"Cancellation penalty fee for repeated order cancellations (Order {order.Id})",
+                    ReferenceId = $"penalty_{order.Id}",
                     CreatedAt = DateTimeOffset.UtcNow
                 });
             }
-            order.PaymentStatus = "refunded";
-        }
-        else if (penaltyAmount > 0 && wallet is not null)
+
+            await RestoreStockAsync(order);
+            order.Status = "Cancelled";
+
+            var cancelTrackingMessage = penaltyAmount > 0
+                ? (order.PaymentStatus == "refunded"
+                    ? $"Your order was cancelled. {netRefund:0.##} EGP was returned to your wallet after deducting a {penaltyAmount:0.##} EGP repeated cancellation fee."
+                    : $"Your order was cancelled. A {penaltyAmount:0.##} EGP fee was applied due to repeated cancellations.")
+                : (refundBase > 0
+                    ? $"Your order was cancelled and {refundBase:0.##} EGP was returned to your wallet."
+                    : "Your order was cancelled.");
+
+            order.TrackingEvents.Add(CreateTrackingEvent(
+                order.Id,
+                "Cancelled",
+                DateTimeOffset.UtcNow,
+                cancelTrackingMessage));
+
+            await db.SaveChangesAsync();
+            await transaction.CommitAsync();
+            return ToDto(order);
+        });
+
+        if (cancelledOrder is null)
         {
-            // Cash on delivery with repeated cancellation: record penalty debit on wallet
-            wallet.Balance -= penaltyAmount;
-            wallet.LifetimeDebit += penaltyAmount;
-            wallet.UpdatedAt = DateTimeOffset.UtcNow;
-            wallet.Transactions.Add(new WalletTransactionEntity
-            {
-                Id = $"wtx_{Guid.NewGuid():N}",
-                WalletId = wallet.Id,
-                Amount = penaltyAmount,
-                Type = "debit",
-                ActorRole = "system",
-                Reason = $"Cancellation penalty fee for repeated order cancellations (Order {order.Id})",
-                ReferenceId = $"penalty_{order.Id}",
-                CreatedAt = DateTimeOffset.UtcNow
-            });
+            return null;
         }
-
-        await RestoreStockAsync(order);
-        order.Status = "Cancelled";
-
-        var cancelTrackingMessage = penaltyAmount > 0
-            ? (order.PaymentStatus == "refunded"
-                ? $"Your order was cancelled. {netRefund:0.##} EGP was returned to your wallet after deducting a {penaltyAmount:0.##} EGP repeated cancellation fee."
-                : $"Your order was cancelled. A {penaltyAmount:0.##} EGP fee was applied due to repeated cancellations.")
-            : (refundBase > 0
-                ? $"Your order was cancelled and {refundBase:0.##} EGP was returned to your wallet."
-                : "Your order was cancelled.");
-
-        order.TrackingEvents.Add(CreateTrackingEvent(
-            order.Id,
-            "Cancelled",
-            DateTimeOffset.UtcNow,
-            cancelTrackingMessage));
-
-        await db.SaveChangesAsync();
-        await transaction.CommitAsync();
 
         await trackingHub.Clients
             .Group(OrderTrackingHub.OrderGroup(id))
             .SendAsync(OrderTrackingHub.OrderStatusChangedEvent, new { OrderId = id, Status = "Cancelled" });
 
-        return ToDto(order);
+        return cancelledOrder;
     }
 
     public async Task<OrderDto?> AssignDeliveryAsync(string id, string deliveryUserId)

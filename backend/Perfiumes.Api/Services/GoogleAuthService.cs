@@ -3,7 +3,12 @@ using Perfiumes.Api.Models;
 
 namespace Perfiumes.Api.Services;
 
-public sealed class GoogleAuthService(HttpClient httpClient, IConfiguration configuration, AdminAuthService auth, UserService users)
+public sealed class GoogleAuthService(
+    HttpClient httpClient,
+    IConfiguration configuration,
+    AdminAuthService auth,
+    UserService users,
+    ILogger<GoogleAuthService> logger)
 {
     private readonly string _clientId = configuration["GoogleAuth:ClientId"] ?? "";
 
@@ -15,8 +20,17 @@ public sealed class GoogleAuthService(HttpClient httpClient, IConfiguration conf
         }
 
         var tokenInfo = await VerifyCredentialAsync(credential, cancellationToken);
-        if (tokenInfo is null || !string.Equals(tokenInfo.Audience, _clientId, StringComparison.Ordinal))
+        if (tokenInfo is null)
         {
+            return null;
+        }
+
+        if (!string.Equals(tokenInfo.Audience, _clientId, StringComparison.Ordinal))
+        {
+            logger.LogWarning(
+                "Google ID token rejected because its audience does not match GoogleAuth:ClientId. TokenAudience={TokenAudience}, ConfiguredClientId={ConfiguredClientId}.",
+                tokenInfo.Audience,
+                _clientId);
             return null;
         }
 
@@ -37,6 +51,9 @@ public sealed class GoogleAuthService(HttpClient httpClient, IConfiguration conf
 
         if (!response.IsSuccessStatusCode)
         {
+            logger.LogWarning(
+                "Google tokeninfo rejected the ID token with HTTP {StatusCode}.",
+                (int)response.StatusCode);
             return null;
         }
 
@@ -47,6 +64,7 @@ public sealed class GoogleAuthService(HttpClient httpClient, IConfiguration conf
         if (!root.TryGetProperty("email_verified", out var verified)
             || !string.Equals(verified.GetString(), "true", StringComparison.OrdinalIgnoreCase))
         {
+            logger.LogWarning("Google ID token rejected because the email is not verified.");
             return null;
         }
 
