@@ -1,5 +1,5 @@
 export const environment = {
   production: true,
   apiBaseUrl: '',
-  googleClientId: '160818894815-mben2oq9comjfu61hj6b5edil8h8fl5d.apps.googleusercontent.com'
+  googleClientId: '927867813745-eqcvfso30ba39mmeit4a0392v3o2bjqm.apps.googleusercontent.com'
 };
